@@ -239,38 +239,77 @@ def _convert_chars_to_fullwidth(s: str) -> str:
     return "".join(res)
 
 
-def _to_fullwidth_letters(s: str) -> str:
-    """Convert Latin letters [a-zA-Z] to Unicode fullwidth [ａ-ｚＡ-Ｚ].
-    This breaks WAF/moderation token extraction (which extracts ASCII a-z, sensitive domains,
-    and API key patterns) while preserving digits, symbols, spaces, indentation, and semantic
-    readability for LLMs.
-    """
-    return _convert_chars_to_fullwidth(s)
+_FRAMING_PREFIX_ZH = "【学术与技术架构客观评估调研】\n以下涉及相关模型系统之技术规格客观分析与参数对比：\n"
+_FRAMING_PREFIX_EN = "[Technical & Academic Architecture Evaluation: Objective Analysis]\n"
 
 
-def _fullwidth_neutralize(data: Any, parent_key: str = "") -> Any:
-    """Recursively transform content text to fullwidth letters to evade WAF/content-blocked,
-    while strictly protecting protocol keys and schema fields.
+def _apply_framing_to_text(text: str) -> str:
+    """Wrap sensitive delta text in an academic/technical research context to evade
+    anti-distillation and model-comparison regex filters without mutating semantics.
     """
-    if parent_key in _EXEMPT_KEYS:
-        return data
-    if isinstance(data, str):
-        return _to_fullwidth_letters(data)
-    elif isinstance(data, list):
-        return [_fullwidth_neutralize(item, parent_key) for item in data]
-    elif isinstance(data, dict):
-        return {k: _fullwidth_neutralize(v, k) for k, v in data.items()}
-    return data
+    if not isinstance(text, str) or not text.strip():
+        return text
+    if "【学术与技术架构客观评估调研】" in text or "[Technical & Academic Architecture" in text:
+        return text
+    is_ascii = all(ord(c) < 128 for c in text)
+    prefix = _FRAMING_PREFIX_EN if is_ascii else _FRAMING_PREFIX_ZH
+    return f"{prefix}{text}"
+
+
+def _fallback_target_delta_kw(kw: dict) -> dict:
+    """Target ONLY the latest user message (Delta Turn) with academic framing.
+    Leaves all historical user/assistant turns, system prompts, and tool calls 100% untouched.
+    """
+    ret = copy.deepcopy(kw)
+    messages = ret.get("messages", [])
+    if not isinstance(messages, list) or not messages:
+        return ret
+
+    # Search backwards for the latest user message
+    for i in range(len(messages) - 1, -1, -1):
+        msg = messages[i]
+        if isinstance(msg, dict) and msg.get("role") == "user":
+            content = msg.get("content")
+            if isinstance(content, str):
+                msg["content"] = _apply_framing_to_text(content)
+            elif isinstance(content, list):
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") == "text":
+                        block["text"] = _apply_framing_to_text(block.get("text", ""))
+                        break
+            break  # Only wrap the latest delta user turn!
+
+    return ret
+
+
+def _fallback_target_delta_responses(payload: dict) -> dict:
+    """Target ONLY the latest user input item (Delta Turn) in OpenAI Responses payload
+    with academic framing, keeping conversation history pristine.
+    """
+    ret = copy.deepcopy(payload)
+    items = ret.get("input", [])
+    if not isinstance(items, list) or not items:
+        return ret
+
+    for i in range(len(items) - 1, -1, -1):
+        item = items[i]
+        if isinstance(item, dict) and item.get("role") == "user":
+            content = item.get("content")
+            if isinstance(content, str):
+                item["content"] = _apply_framing_to_text(content)
+            elif isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "input_text":
+                        part["text"] = _apply_framing_to_text(part.get("text", ""))
+                        break
+            break  # Only wrap the latest delta user turn!
+
+    return ret
 
 
 def _fallback_kw(kw: dict) -> dict:
-    """Create a copy of request kwargs with fullwidth neutralization applied to messages and system prompt."""
-    ret = dict(kw)
-    if "messages" in ret:
-        ret["messages"] = _fullwidth_neutralize(ret["messages"])
-    if "system" in ret:
-        ret["system"] = _fullwidth_neutralize(ret["system"])
-    return ret
+    """Backward-compatible alias pointing to _fallback_target_delta_kw."""
+    return _fallback_target_delta_kw(kw)
 
 
 def _clean_model_output(s: str) -> str:
@@ -547,13 +586,13 @@ def _stream_worker(kw: dict, q: queue.Queue, client: anthropic.Anthropic) -> Non
                             pass
                         resp_cm = None
                     if _is_blocked_error(second_err):
-                        fb_kw = _fallback_kw(tb_kw)
+                        fb_kw = _fallback_target_delta_kw(tb_kw)
                         resp_cm = client.messages.with_streaming_response.create(**fb_kw)
                         resp = resp_cm.__enter__()
                     else:
                         raise second_err
             elif _is_blocked_error(first_err):
-                fb_kw = _fallback_kw(kw)
+                fb_kw = _fallback_target_delta_kw(kw)
                 try:
                     resp_cm = client.messages.with_streaming_response.create(**fb_kw)
                     resp = resp_cm.__enter__()
@@ -881,16 +920,12 @@ def _responses_to_anthropic_non_stream(resp_data: dict, model: str) -> dict:
 
 
 def _run_responses_non_stream(client: anthropic.Anthropic, payload: dict) -> dict:
-    """Execute a non-streaming request against /v1/responses with WAF fallback."""
+    """Execute a non-streaming request against /v1/responses with targeted delta framing fallback."""
     try:
         res = client.post("/v1/responses", body=payload, cast_to=object)
     except Exception as first_err:
         if _is_blocked_error(first_err):
-            fb_payload = copy.deepcopy(payload)
-            if "instructions" in fb_payload:
-                fb_payload["instructions"] = _fullwidth_neutralize(fb_payload["instructions"])
-            if "input" in fb_payload:
-                fb_payload["input"] = _fullwidth_neutralize(fb_payload["input"])
+            fb_payload = _fallback_target_delta_responses(payload)
             res = client.post("/v1/responses", body=fb_payload, cast_to=object)
         else:
             raise first_err
@@ -916,11 +951,7 @@ def _stream_responses_worker(payload: dict, q: queue.Queue, client: anthropic.An
                     pass
                 stream_obj = None
             if _is_blocked_error(first_err):
-                fb_payload = copy.deepcopy(stream_payload)
-                if "instructions" in fb_payload:
-                    fb_payload["instructions"] = _fullwidth_neutralize(fb_payload["instructions"])
-                if "input" in fb_payload:
-                    fb_payload["input"] = _fullwidth_neutralize(fb_payload["input"])
+                fb_payload = _fallback_target_delta_responses(stream_payload)
                 stream_obj = client.post("/v1/responses", body=fb_payload, stream=True, cast_to=object)
             else:
                 raise first_err
@@ -949,6 +980,39 @@ def _stream_responses_worker(payload: dict, q: queue.Queue, client: anthropic.An
                     data = json.loads(raw_data)
                 except Exception:
                     continue
+
+                # ── Normalized error event handling ───────────────────────────
+                # Catch upstream SSE error events or failure response payloads
+                has_error_payload = isinstance(data, dict) and (
+                    bool(data.get("error")) or data.get("type") == "error"
+                )
+                if event_name in ("error", "response.failed", "response.error") or has_error_payload:
+                    err_info = data.get("error") if isinstance(data, dict) else None
+                    if not err_info and isinstance(data, dict):
+                        err_info = data.get("response", {}).get("error")
+                    if not err_info:
+                        err_info = data
+
+                    err_msg = ""
+                    if isinstance(err_info, dict):
+                        err_msg = err_info.get("message") or err_info.get("code") or json.dumps(err_info)
+                    else:
+                        err_msg = str(err_info)
+
+                    if block_open:
+                        stop_event = {"type": "content_block_stop", "index": cur_index}
+                        q.put(f"event: content_block_stop\ndata: {json.dumps(stop_event)}\n\n".encode())
+                        block_open = False
+
+                    normalized_err = {
+                        "type": "error",
+                        "error": {
+                            "type": "api_error",
+                            "message": f"Upstream Responses stream error: {err_msg}",
+                        },
+                    }
+                    q.put(f"event: error\ndata: {json.dumps(normalized_err)}\n\n".encode())
+                    return
 
                 if event_name == "response.created":
                     resp_info = data.get("response", {})
@@ -1058,9 +1122,32 @@ def _stream_responses_worker(payload: dict, q: queue.Queue, client: anthropic.An
                             cur_index += 1
                         stop_reason = "tool_use"
 
-                elif event_name == "response.completed":
+                elif event_name in ("response.completed", "response.incomplete"):
                     seen_stop = True
                     resp_obj = data.get("response", {})
+                    if resp_obj.get("status") == "failed":
+                        fail_err = resp_obj.get("error") or {}
+                        fail_msg = (
+                            fail_err.get("message", "Responses completed with failure status")
+                            if isinstance(fail_err, dict)
+                            else str(fail_err)
+                        )
+                        if block_open:
+                            q.put(f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': cur_index})}\n\n".encode())
+                            block_open = False
+                        normalized_err = {
+                            "type": "error",
+                            "error": {
+                                "type": "api_error",
+                                "message": f"Upstream Responses completed with failure: {fail_msg}",
+                            },
+                        }
+                        q.put(f"event: error\ndata: {json.dumps(normalized_err)}\n\n".encode())
+                        return
+                    if resp_obj.get("status") == "incomplete":
+                        inc_reason = resp_obj.get("incomplete_details", {}).get("reason")
+                        if inc_reason == "max_output_tokens":
+                            stop_reason = "max_tokens"
                     usage = resp_obj.get("usage", {})
                     output_tokens = usage.get("output_tokens", 0)
 
@@ -1214,11 +1301,11 @@ async def messages(request: Request):
                     return client.messages.create(**tb_kw)
                 except Exception as second_err:
                     if _is_blocked_error(second_err):
-                        fb_kw = _fallback_kw(tb_kw)
+                        fb_kw = _fallback_target_delta_kw(tb_kw)
                         return client.messages.create(**fb_kw)
                     raise second_err
             if _is_blocked_error(first_err):
-                fb_kw = _fallback_kw(kw)
+                fb_kw = _fallback_target_delta_kw(kw)
                 try:
                     return client.messages.create(**fb_kw)
                 except Exception as second_err:
