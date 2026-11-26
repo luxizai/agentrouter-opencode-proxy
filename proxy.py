@@ -713,6 +713,8 @@ MODELS_LIST: list[dict[str, Any]] = [
     {"id": "claude-opus-5-5", "object": "model", "upstream": "anthropic"},
     {"id": "gpt-6.1-sol", "object": "model", "upstream": "openai"},
     {"id": "gpt-5.6-sol", "object": "model", "upstream": "anthropic"},
+    {"id": "gpt-6.2-astra", "object": "model", "upstream": "openai"},
+    {"id": "gpt-6.2-sol", "object": "model", "upstream": "openai"},
 ]
 
 
