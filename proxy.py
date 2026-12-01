@@ -708,6 +708,7 @@ async def _stream_gen(kw: dict, client: anthropic.Anthropic):
 
 MODELS_LIST: list[dict[str, Any]] = [
     {"id": "deepseek-v4-flash", "object": "model", "upstream": "anthropic"},
+    {"id": "deepseek-v4.1-flash", "object": "model", "upstream": "anthropic"},
     {"id": "glm-5.3", "object": "model", "upstream": "anthropic"},
     {"id": "gpt-6-astra", "object": "model", "upstream": "openai"},
     {"id": "claude-opus-5-5", "object": "model", "upstream": "anthropic"},
